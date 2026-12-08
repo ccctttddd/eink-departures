@@ -69,7 +69,7 @@ Panel epaper;
 Preferences prefs;
 
 // ================= settings =================
-const int   FW_VERSION = 4;                           // bump for every release; boards install any higher version
+const int   FW_VERSION = 7;                           // bump for every release; boards install any higher version
 const char* OTA_BASE   = "https://ccctttddd.github.io/eink-departures/";   // stable; beta lives under beta/
 const char* SETUP_AP   = "Munich-Board-Setup";
 const char* TZ_MUNICH  = "CET-1CEST,M3.5.0,M10.5.0/3";
@@ -1177,6 +1177,7 @@ void installUpdate(int version, const String& bin, const String& md5, int size) 
     forceFull = true;
     return;
   }
+  prefs.putInt("tried", version);
   Serial.println("[ota] installed, restarting");
   delay(500);
   ESP.restart();
@@ -1203,7 +1204,11 @@ bool checkForUpdate() {
   if (e) return false;
   int latest = doc["version"] | 0;
   Serial.printf("[ota] %s channel: running v%d, published v%d\n", channel.c_str(), FW_VERSION, latest);
-  if (latest > FW_VERSION)
+  // Still running something older than what was last installed means that version was rolled back.
+  // Don't install it again, or the board would loop; wait for a newer one.
+  if (latest > FW_VERSION && latest == prefs.getInt("tried", 0))
+    Serial.printf("[ota] v%d failed here before, skipping it\n", latest);
+  else if (latest > FW_VERSION)
     installUpdate(latest, doc["bin"] | "firmware.bin", doc["md5"] | "", doc["size"] | 0);
   return true;
 }
