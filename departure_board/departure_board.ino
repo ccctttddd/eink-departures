@@ -69,13 +69,18 @@ Panel epaper;
 Preferences prefs;
 
 // ================= settings =================
-const int   FW_VERSION = 2;                           // bump for every release; boards install any higher version
+const int   FW_VERSION = 3;                           // bump for every release; boards install any higher version
 const char* OTA_BASE   = "https://ccctttddd.github.io/eink-departures/";   // stable; beta lives under beta/
 const char* SETUP_AP   = "Munich-Board-Setup";
 const char* TZ_MUNICH  = "CET-1CEST,M3.5.0,M10.5.0/3";
 const char* EFA_URL    = "https://efa.mvv-muenchen.de/ng/XML_DM_REQUEST?outputFormat=rapidJSON"
                          "&type_dm=any&mode=direct&useRealtime=1&depType=stopEvents&limit=30";
 
+const char* TRIP_URL   = "https://efa.mvv-muenchen.de/ng/XML_TRIP_REQUEST2?outputFormat=rapidJSON&useRealtime=1"
+                         "&type_origin=coord&type_destination=coord&calcNumberOfTrips=5&coordListOutputFormat=NONE";
+
+const uint32_t ROUTES_SHOW_SEC    = 300;             // then back to departures
+const int      BUS_PENALTY_SEC    = 180;             // slight preference for rail: each bus ride counts as this much later
 const uint32_t REFRESH_SEC        = 60;
 const uint32_t REFRESH_NIGHT_SEC  = 600;
 const uint32_t FULL_REFRESH_SEC   = 3 * 3600;        // partial updates in between; a full refresh clears ghosting
@@ -107,6 +112,13 @@ const int SBAHN_W = 326;
 const int FOOTER_Y = 457;
 const int ROWS = 4;                                  // departures per list: two each way
 
+// Door-to-door routes. Where home and the two places are is stored only on the board (serial
+// commands "home" and "place"), never in this code or the published firmware.
+const int NPLACES = 2;
+struct Place { String label; String pos; };          // pos is "lat,lon"
+struct Leg { int cls; String line; String to; int mins; };
+struct Route { bool ok = false; time_t leave = 0, arrive = 0; std::vector<Leg> legs; };
+
 // ================= data =================
 // Destinations and line numbers all come from MVV, so diversions and early terminations show as they are.
 struct Dep { String route; String dest; String platform; time_t when; time_t planned; };
@@ -123,6 +135,9 @@ const char* GROUP_NAME[NGROUPS] = { "U-Bahn", "bus", "S-Bahn", "regional" };
 int sourceOf(int group) { return group <= G_BUS ? S_PARTNACH : S_HARRAS; }
 
 // ================= state =================
+String homePos;
+Place places[NPLACES];
+unsigned long routesUntilMs = 0;                     // non-zero while the route screen is showing
 int failCount = 0;
 time_t lastOk = 0;
 String lastErr = "none";
@@ -249,9 +264,11 @@ struct HttpBody {
 };
 
 // MVV data is public and read-only, so its certificate isn't checked.
-bool fetchJson(const String& url, JsonDocument& doc, JsonDocument& filter, String& err) {
+bool fetchJson(const String& url, JsonDocument& doc, JsonDocument& filter, String& err,
+               const char* expect = "stopEvents", bool verify = false) {
   WiFiClientSecure client;
-  client.setInsecure();
+  if (verify) client.useBuiltinCACertBundle();       // route requests carry home's position
+  else client.setInsecure();
   HTTPClient http;
   http.useHTTP10(true);                              // no chunked encoding, so the stream can be parsed directly
   http.setTimeout(15000);
@@ -260,9 +277,10 @@ bool fetchJson(const String& url, JsonDocument& doc, JsonDocument& filter, Strin
   bool ok = false;
   if (code == 200) {
     HttpBody body(http.getStream(), http.getSize());
-    DeserializationError e = deserializeJson(doc, body, DeserializationOption::Filter(filter));
+    DeserializationError e = deserializeJson(doc, body, DeserializationOption::Filter(filter),
+                                             DeserializationOption::NestingLimit(24));
     if (e) err = String("bad data from MVV (") + e.c_str() + ")";
-    else if (!doc["stopEvents"].is<JsonArray>()) err = "MVV sent no departures";
+    else if (!doc[expect].is<JsonArray>()) err = String("MVV sent no ") + expect;
     else ok = true;
   } else if (code > 0) {
     err = "MVV error HTTP " + String(code);
@@ -323,7 +341,7 @@ void drawCard(int x, int y, int w, int h) {
 // No background box, and no library centring: both measure to the tallest accented letter,
 // which pushes text low and out of badges.
 void drawText(const String& s, int x, int cy, const GFXfont* font, int datum = L_BASELINE, int color = TFT_BLACK) {
-  int capHeight = font == &Bold18 ? 25 : font == &Bold9 || font == &Sans9 ? 13 : 17;
+  int capHeight = font == &Bold24 ? 33 : font == &Bold18 ? 25 : font == &Bold9 || font == &Sans9 ? 13 : 17;
   epaper.setTextColor(color);
   epaper.setTextDatum(datum);
   epaper.setFreeFont(font);
@@ -570,7 +588,194 @@ void drawInfo(time_t now) {
   for (String& l : lines) { epaper.drawString(fitText(l, 720), MARGIN + 20, y); y += 48; }
   epaper.setFreeFont(&Sans9);
   epaper.setTextDatum(ML_DATUM);
-  epaper.drawString("D1 refresh   |   D2 clean screen   |   hold D4 5 s: forget Wi-Fi", MARGIN + 4, FOOTER_Y);
+  epaper.drawString("D1 refresh   |   D2 routes / departures   |   hold D4 5 s: forget Wi-Fi", MARGIN + 4, FOOTER_Y);
+  show();
+}
+
+// ================= routes =================
+bool isWalk(int cls) { return cls >= 99; }
+bool isBus(int cls)  { return cls >= 5 && cls <= 11; }
+
+// "lat,lon" to MVV's "lon:lat:WGS84[DD.ddddd]", URL-encoded.
+String coordParam(const String& pos) {
+  int comma = pos.indexOf(',');
+  return pos.substring(comma + 1) + "%3A" + pos.substring(0, comma) + "%3AWGS84%5BDD.ddddd%5D";
+}
+
+// The best way from home to a place if leaving now.
+bool fetchRoute(const Place& place, Route& best, String& err) {
+  JsonDocument filter;
+  JsonObject leg = filter["journeys"].add<JsonObject>()["legs"].add<JsonObject>();
+  leg["duration"] = true;
+  leg["isCancelled"] = true;
+  leg["transportation"]["number"] = true;
+  leg["transportation"]["product"]["class"] = true;
+  leg["origin"]["departureTimePlanned"] = true;
+  leg["origin"]["departureTimeEstimated"] = true;
+  leg["destination"]["name"] = true;
+  leg["destination"]["arrivalTimePlanned"] = true;
+  leg["destination"]["arrivalTimeEstimated"] = true;
+  String url = String(TRIP_URL) + "&name_origin=" + coordParam(homePos) + "&name_destination=" + coordParam(place.pos);
+  JsonDocument doc;
+  if (!fetchJson(url, doc, filter, err, "journeys", true)) {
+    esp_task_wdt_reset();
+    doc.clear();
+    if (!fetchJson(url, doc, filter, err, "journeys", true)) return false;
+  }
+
+  time_t now = time(nullptr), bestScore = 0;
+  for (JsonObject journey : doc["journeys"].as<JsonArray>()) {
+    Route r;
+    bool cancelled = false;
+    int buses = 0;
+    for (JsonObject l : journey["legs"].as<JsonArray>()) {
+      Leg g;
+      g.cls = l["transportation"]["product"]["class"] | 100;
+      g.line = l["transportation"]["number"] | "";
+      g.to = shortName(l["destination"]["name"] | "");
+      g.mins = ((l["duration"] | 0) + 59) / 60;
+      time_t dep = parseUtc(l["origin"]["departureTimeEstimated"] | (l["origin"]["departureTimePlanned"] | ""));
+      time_t arr = parseUtc(l["destination"]["arrivalTimeEstimated"] | (l["destination"]["arrivalTimePlanned"] | ""));
+      if (r.legs.empty()) r.leave = dep;
+      r.arrive = arr;
+      cancelled |= l["isCancelled"] | false;
+      buses += isBus(g.cls);
+      r.legs.push_back(g);
+    }
+    if (cancelled || r.legs.empty() || !r.arrive || r.leave < now - 60) continue;
+    time_t score = r.arrive + buses * BUS_PENALTY_SEC;
+    if (!best.ok || score < bestScore || (score == bestScore && r.leave > best.leave)) {
+      best = r;
+      best.ok = true;
+      bestScore = score;
+    }
+  }
+  if (!best.ok) err = "no route found";
+  return best.ok;
+}
+
+// A line with round ends.
+void stroke(int x1, int y1, int x2, int y2) {
+  int steps = max(abs(x2 - x1), abs(y2 - y1));
+  for (int i = 0; i <= steps; i++)
+    epaper.fillCircle(x1 + (x2 - x1) * i / max(steps, 1), y1 + (y2 - y1) * i / max(steps, 1), 2, TFT_BLACK);
+}
+
+void drawWalker(int x, int cy) {
+  epaper.fillCircle(x + 15, cy - 15, 4, TFT_BLACK);
+  stroke(x + 13, cy - 7, x + 11, cy + 3);                                   // body
+  stroke(x + 11, cy + 3, x + 16, cy + 9);  stroke(x + 16, cy + 9, x + 17, cy + 16);   // front leg
+  stroke(x + 11, cy + 3, x + 8, cy + 10);  stroke(x + 8, cy + 10, x + 3, cy + 16);    // back leg
+  stroke(x + 13, cy - 7, x + 18, cy - 1);  stroke(x + 18, cy - 1, x + 22, cy);        // arms
+  stroke(x + 13, cy - 7, x + 7, cy - 3);   stroke(x + 7, cy - 3, x + 6, cy + 2);
+}
+
+void drawHouse(int x, int cy) {
+  epaper.fillTriangle(x, cy - 2, x + 18, cy - 18, x + 36, cy - 2, TFT_BLACK);
+  epaper.fillRect(x + 6, cy - 4, 24, 20, TFT_BLACK);
+  epaper.fillRoundRect(x + 14, cy + 3, 9, 13, 3, TFT_WHITE);
+}
+
+// Line badge, shaped by mode: square U-Bahn, round-ended S-Bahn and bus, outlined tram and rail.
+int drawLineBadge(const Leg& leg, int x, int cy) {
+  int w = max(48, textW(leg.line, &Bold12) + 22);
+  bool outlined = leg.cls != 1 && leg.cls != 2 && !isBus(leg.cls);
+  int radius = leg.cls == 2 || outlined ? 5 : 17;
+  epaper.fillRoundRect(x, cy - 17, w, 34, radius, TFT_BLACK);
+  if (outlined) epaper.fillRoundRect(x + 2, cy - 15, w - 4, 30, 3, TFT_WHITE);
+  drawText(leg.line, x + w / 2, cy, &Bold12, C_BASELINE, outlined ? TFT_BLACK : TFT_WHITE);
+  return w;
+}
+
+// walking man > U6 > U2 > walking man. Walks while changing aren't shown.
+void drawChain(const Route& r, int x, int cy) {
+  bool first = true;
+  for (int i = 0; i < (int)r.legs.size(); i++) {
+    const Leg& g = r.legs[i];
+    if (isWalk(g.cls) && i != 0 && i != (int)r.legs.size() - 1) continue;
+    if (!first) {                                    // chevron
+      stroke(x + 8, cy - 7, x + 15, cy);
+      stroke(x + 15, cy, x + 8, cy + 7);
+      x += 28;
+    }
+    first = false;
+    if (isWalk(g.cls)) {
+      drawWalker(x, cy);
+      String m = String(g.mins) + "'";
+      drawText(m, x + 27, cy + 8, &Sans9);
+      x += 30 + textW(m, &Sans9) + 4;
+    } else {
+      x += drawLineBadge(g, x, cy) + 4;
+    }
+  }
+}
+
+// "Walk to <stop>  ·  <line> to <stop>  ·  walk N min", wrapped onto two lines.
+void drawSteps(const Route& r, int x, int cy, int maxW) {
+  std::vector<String> steps;
+  int n = r.legs.size();
+  for (int i = 0; i < n; i++) {
+    const Leg& g = r.legs[i];
+    if (!isWalk(g.cls)) steps.push_back(g.line + " to " + g.to);
+    else if (n == 1 || i == n - 1) steps.push_back("walk " + String(g.mins) + " min");
+    else if (i == 0) steps.push_back("Walk to " + g.to);
+  }
+  String line;
+  int row = 0;
+  for (const String& step : steps) {
+    String joined = line.length() ? line + "  ·  " + step : step;
+    if (line.length() && row == 0 && textW(joined, &Sans12) > maxW) {
+      drawText(line, x, cy, &Sans12);
+      row = 1;
+      line = step;
+    } else {
+      line = joined;
+    }
+  }
+  drawText(fit(line, maxW, &Sans12), x, cy + row * 28, &Sans12);
+}
+
+void drawRouteTitle(time_t now) {
+  epaper.fillScreen(TFT_WHITE);
+  drawHouse(MARGIN + 6, 32);
+  drawText("If you leave now ...", MARGIN + 56, 33, &Bold18);
+  drawText(hhmm(now), 800 - MARGIN - 6, 33, &Bold18, R_BASELINE);
+}
+
+void showRoutes() {
+  Route routes[NPLACES];
+  String errors[NPLACES];
+  for (int i = 0; i < NPLACES; i++) {
+    if (!homePos.length() || !places[i].pos.length()) continue;
+    esp_task_wdt_reset();
+    if (!fetchRoute(places[i], routes[i], errors[i]))
+      Serial.printf("[route] %d failed: %s\n", i + 1, errors[i].c_str());
+    else
+      Serial.printf("[route] %d ok, %d legs, heap %u\n", i + 1, routes[i].legs.size(), ESP.getFreeHeap());
+  }
+
+  time_t now = time(nullptr);
+  drawRouteTitle(now);
+  for (int i = 0; i < NPLACES; i++) {
+    int y = 62 + i * 196, h = 186, x = MARGIN, right = 800 - MARGIN - 20;
+    drawCard(x, y, FULL_W, h);
+    const Route& r = routes[i];
+    if (!homePos.length() || !places[i].pos.length()) {
+      drawText("No place set up yet", x + 20, y + h / 2, &Sans12);
+      continue;
+    }
+    drawText(fit(places[i].label, 500, &Bold18), x + 20, y + 33, &Bold18);
+    if (!r.ok) {
+      drawText(fit("Couldn't find a route: " + errors[i], FULL_W - 40, &Sans12), x + 20, y + 100, &Sans12);
+      continue;
+    }
+    drawText(hhmm(r.arrive), right, y + 36, &Bold24, R_BASELINE);
+    drawText("leave " + hhmm(r.leave), right, y + 74, &Sans12, R_BASELINE);
+    drawText(String((int)(r.arrive - now + 59) / 60) + " min from now", right, y + 99, &Sans9, R_BASELINE);
+    drawChain(r, x + 20, y + 83);
+    drawSteps(r, x + 20, y + 137, FULL_W - 40);
+  }
+  drawFooterLine(now);
   show();
 }
 
@@ -745,6 +950,21 @@ void forgetWifi() {
   ESP.restart();
 }
 
+void toggleRoutes() {
+  infoUntilMs = 0;
+  nextRefreshMs = 0;
+  if (routesUntilMs) {
+    routesUntilMs = 0;
+    Serial.println("[button] D2: departures");
+    return;
+  }
+  routesUntilMs = millis() + ROUTES_SHOW_SEC * 1000UL;
+  Serial.println("[button] D2: routes");
+  drawRouteTitle(time(nullptr));
+  drawText("Finding the best way ...", 400, 240, &Sans12, C_BASELINE);
+  show();
+}
+
 void handleButtons() {
   for (int i = 0; i < 3; i++) {
     if (!btnFlag[i]) continue;
@@ -764,10 +984,7 @@ void handleButtons() {
       nextRefreshMs = 0;
     } else if (i == 1) {
     } else if (i == 1) {
-      Serial.println("[button] D2: full refresh");
-      infoUntilMs = 0;
-      forceFull = true;
-      nextRefreshMs = 0;
+      toggleRoutes();
     } else {
       Serial.println("[button] D4: info screen");
       infoUntilMs = millis() + INFO_SHOW_SEC * 1000UL;
@@ -779,6 +996,9 @@ void handleButtons() {
 // Serial commands, for setting up a board over USB:
 //   channel beta|stable    which release channel this board follows
 //   heartbeat <url>|off    override the compiled-in healthchecks.io URL for this board
+//   home <lat,lon>         where routes start (tools/set_places.py sets this and the places)
+//   place <1|2> <lat,lon> <label>
+//   routes                 same as pressing D2
 //   shot                   dump the screen (tools/screenshot.py)
 //   update                 check for an update now
 void handleSerial() {
@@ -798,6 +1018,22 @@ void handleSerial() {
       heartbeatUrl = url == "off" ? "" : url;
       prefs.putString("heartbeat", heartbeatUrl);
       Serial.println("[serial] heartbeat = " + (heartbeatUrl.length() ? heartbeatUrl : String("off")));
+    } else if (line.startsWith("home ")) {
+      homePos = line.substring(5);
+      prefs.putString("home", homePos);
+      Serial.println("[serial] home saved");
+    } else if (line.startsWith("place ")) {           // place <1|2> <lat,lon> <label>
+      int i = line.substring(6).toInt() - 1;
+      int sp = line.indexOf(' ', 8);
+      if (i >= 0 && i < NPLACES && sp > 0) {
+        places[i].pos = line.substring(8, sp);
+        places[i].label = line.substring(sp + 1);
+        prefs.putString(i ? "pos2" : "pos1", places[i].pos);
+        prefs.putString(i ? "label2" : "label1", places[i].label);
+        Serial.printf("[serial] place %d saved\n", i + 1);
+      }
+    } else if (line == "routes") {                     // same as pressing D2
+      toggleRoutes();
     } else if (line == "shot") {
       // Dumps what the panel shows, for tools/screenshot.py.
       Serial.println("[shot] begin");
@@ -810,7 +1046,7 @@ void handleSerial() {
     } else if (line == "update") {
       checkForUpdate();
     } else if (line.length()) {
-      Serial.println("[serial] commands: channel beta|stable, heartbeat <url>|off, shot, update");
+      Serial.println("[serial] commands: channel beta|stable, heartbeat <url>|off, home, place, routes, shot, update");
     }
     line = "";
   }
@@ -824,6 +1060,9 @@ void setup() {
   prefs.begin("board", false);
   channel = prefs.getString("channel", "stable");
   if (prefs.isKey("heartbeat")) heartbeatUrl = prefs.getString("heartbeat", "");
+  homePos = prefs.getString("home", "");
+  places[0] = { prefs.getString("label1", ""), prefs.getString("pos1", "") };
+  places[1] = { prefs.getString("label2", ""), prefs.getString("pos2", "") };
 
   bool otaPending = otaPendingVerify();
   Serial.printf("\n===== departure board v%d (%s)%s =====\n", FW_VERSION, channel.c_str(), otaPending ? " new, unconfirmed" : "");
@@ -892,11 +1131,12 @@ void loop() {
   }
 
   if (infoUntilMs && millis() > infoUntilMs) { infoUntilMs = 0; nextRefreshMs = 0; }
+  if (routesUntilMs && millis() > routesUntilMs) { routesUntilMs = 0; nextRefreshMs = 0; }
 
   if (!infoUntilMs && millis() >= nextRefreshMs) {
     bool night = timeValid(now) && localHour(now) >= NIGHT_FROM && localHour(now) < NIGHT_TO;
     nextRefreshMs = millis() + (night ? REFRESH_NIGHT_SEC : REFRESH_SEC) * 1000UL;
-    if (WiFi.status() == WL_CONNECTED && timeValid(now)) refresh();
+    if (WiFi.status() == WL_CONNECTED && timeValid(now)) routesUntilMs ? showRoutes() : refresh();
     checkBattery();
   }
 
