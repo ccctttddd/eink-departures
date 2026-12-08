@@ -2,17 +2,21 @@
 
 E-ink Munich departure board with self-updating firmware.
 
-Three boxes: U6 and bus 54 at Partnachplatz, and S-Bahn and regional trains at Harras. Each list shows the next two departures each way. Destinations and line numbers come from the live data, so diversions and early terminations show as they are. Regional trains that leave together and split later share a row. Cancelled trips are left out.
+U6 and bus 54 at Partnachplatz fill most of the screen: for each direction a large countdown to the next departure, with the two after it alongside. S-Bahn and regional trains at Harras sit in a strip below. Destinations and line numbers come from the live data, so diversions and early terminations show as they are. Regional trains that leave together and split later share a row. Cancelled trips are left out, as are departures too soon to walk to. A line below reports current disruptions (MVV's German headlines), and the bottom row has the clock, date and weather.
 
-**D2** switches to a route screen, "If you leave now ...": for two destinations it shows the arrival time, when to set off, and the way there (walk, lines, changes). It picks the earliest arrival, counting each bus ride as 3 minutes later so rail is slightly preferred. It returns to departures after 5 minutes.
+**D2** switches to a route screen, "If you leave now ...": for two destinations it shows when you would arrive, how soon to set off, and a timeline of the way there. It picks the earliest arrival, counting each bus ride as 3 minutes later so rail is slightly preferred. It can be the default screen on weekday mornings. D2 switches back, or it returns after 5 minutes.
 
-Runs from USB power and stays awake, refreshing every minute (10 minutes from 01:00 to 05:00). Only the parts of the screen that change are redrawn, so it doesn't flash. A full refresh every few hours clears ghosting.
+From 23:00 to 06:00 a sleeping screen is shown; any button brings up departures for 5 minutes.
+
+Runs from USB power and stays awake. The screen updates as each minute turns. Only the parts that change are redrawn, so it doesn't flash. A full refresh every few hours clears ghosting.
 
 ## Data
 
 Departures come from the MVV journey planner (EFA, `efa.mvv-muenchen.de/ng/XML_DM_REQUEST`), which needs no key. It isn't a documented public API and can change without notice. If it does, MVG's `www.mvg.de/api/bgw-pt/v3/departures` is the fallback; it returns only a short window of trains at Harras, so it needs extra requests.
 
 To change stops, edit `SOURCE_NAME` and `SOURCE_QUERY` in the sketch. The box layout is in `drawDepartures`.
+
+Weather is from [Open-Meteo](https://open-meteo.com/) (CC BY 4.0, free for non-commercial use), requested for central Munich.
 
 ## Hardware
 
@@ -69,9 +73,13 @@ Addresses and the heartbeat address are never part of this repository or the pub
     { "label": "<name> arrives at work", "address": "<street and number, city>" },
     { "label": "<name> arrives at work", "address": "<street and number, city>" }
   ],
-  "heartbeat": "<ping address>"
+  "heartbeat": "<ping address>",
+  "walk": { "ubahn": 0, "bus": 0, "harras": 0 },
+  "morning": [7, 9]
 }
 ```
+
+A place can also have `"exit": { "stop": "<stop name>", "mins": 0 }`: your own walking time from the stop where you get off, replacing MVV's.
 
 Then, with the board on USB, run `tools/set_places.py`. It looks the addresses up with MVV and stores everything on the board, where it survives updates. Run it again after erasing or replacing a board, and keep a backup of the file. When the route screen is open, the board sends those positions to MVV over verified HTTPS.
 
@@ -84,6 +92,8 @@ Typed into the serial monitor (115200 baud) and kept across updates:
 | `channel beta` / `channel stable` | Release channel this board follows |
 | `heartbeat <url>` / `heartbeat off` | healthchecks.io address to ping |
 | `home`, `place` | Route screen positions (use `tools/set_places.py`) |
+| `walk`, `morning`, `exit` | Walking times, morning hours, walk from the last stop (also set by `set_places.py`) |
+| `preview night` / `preview off` | Check the sleeping screen |
 | `routes` | Same as pressing D2 |
 | `shot` | Dump the screen; `tools/screenshot.py out.png` saves it as an image |
 | `update` | Check for an update now |

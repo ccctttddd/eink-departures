@@ -69,7 +69,7 @@ Panel epaper;
 Preferences prefs;
 
 // ================= settings =================
-const int   FW_VERSION = 3;                           // bump for every release; boards install any higher version
+const int   FW_VERSION = 4;                           // bump for every release; boards install any higher version
 const char* OTA_BASE   = "https://ccctttddd.github.io/eink-departures/";   // stable; beta lives under beta/
 const char* SETUP_AP   = "Munich-Board-Setup";
 const char* TZ_MUNICH  = "CET-1CEST,M3.5.0,M10.5.0/3";
@@ -81,8 +81,10 @@ const char* TRIP_URL   = "https://efa.mvv-muenchen.de/ng/XML_TRIP_REQUEST2?outpu
 
 const uint32_t ROUTES_SHOW_SEC    = 300;             // then back to departures
 const int      BUS_PENALTY_SEC    = 180;             // slight preference for rail: each bus ride counts as this much later
-const uint32_t REFRESH_SEC        = 60;
-const uint32_t REFRESH_NIGHT_SEC  = 600;
+// Scheduled updates start LEAD_SEC before the minute turns, to fetch and draw in time; the finished
+// screen is sent PANEL_SEC before, which is how long the panel takes to change.
+const int      LEAD_SEC           = 12;
+const int      PANEL_SEC          = 2;
 const uint32_t FULL_REFRESH_SEC   = 3 * 3600;        // partial updates in between; a full refresh clears ghosting
 const uint32_t INFO_SHOW_SEC      = 120;
 const uint32_t STALE_MAX_SEC      = 600;             // how long cached departures may stand in for a failed fetch
@@ -94,7 +96,11 @@ const uint32_t WATCHDOG_SEC       = 180;             // longer than the slowest 
 const int      RESTART_HOUR       = 4;               // daily restart: clears heap fragmentation, rechecks for updates
 const float    LOW_BATTERY_V      = 3.45;            // only reachable when unplugged; see checkBattery()
 const unsigned long HOLD_FORGET_MS = 5000;
-const int NIGHT_FROM = 1, NIGHT_TO = 5;              // local hours using REFRESH_NIGHT_SEC
+const int NIGHT_FROM = 23, NIGHT_TO = 6;             // sleeping screen; any button shows departures for a while
+const uint32_t WEATHER_SEC = 1800;
+// Central Munich, deliberately not home: city weather is the same, and this is public.
+const char* WEATHER_URL = "https://api.open-meteo.com/v1/forecast?latitude=48.14&longitude=11.58&current=temperature_2m,weather_code,is_day"
+                          "&hourly=precipitation_probability,weather_code&forecast_hours=12&timezone=Europe%2FBerlin";
 const int BTN_REFRESH = D1;
 const int BTN_VIEW    = D2;
 const int BTN_INFO    = D4;
@@ -106,22 +112,22 @@ const int MARGIN = 18;                               // clearance for a picture-
 const int GAP    = 10;
 const int FULL_W = 800 - 2 * MARGIN;
 const int HALF_W = (FULL_W - GAP) / 2;
-const int TOP_Y  = 12,  TOP_H = 214;                 // U-Bahn and bus
-const int LOW_Y  = 236, LOW_H = 208;                 // Harras: S-Bahn and regional side by side
-const int SBAHN_W = 326;
-const int FOOTER_Y = 457;
-const int ROWS = 4;                                  // departures per list: two each way
+const int SBAHN_W = 346;
+const int FOOTER_Y = 457;                            // info screen
 
 // Door-to-door routes. Where home and the two places are is stored only on the board (serial
 // commands "home" and "place"), never in this code or the published firmware.
 const int NPLACES = 2;
-struct Place { String label; String pos; };          // pos is "lat,lon"
-struct Leg { int cls; String line; String to; int mins; };
+// exitStop/exitMins: the stop to get off at and your own walking time from it, overriding MVV's.
+struct Place { String label; String pos; String exitStop; int exitMins; };   // pos is "lat,lon"
+struct Leg { int cls; String line; String to; int mins; time_t dep; time_t arr; };
 struct Route { bool ok = false; time_t leave = 0, arrive = 0; std::vector<Leg> legs; };
 
 // ================= data =================
 // Destinations and line numbers all come from MVV, so diversions and early terminations show as they are.
 struct Dep { String route; String dest; String platform; time_t when; time_t planned; };
+struct Row { Dep first; std::vector<time_t> times; };          // one destination with its next departures
+struct Weather { bool ok = false; int temp = 0, code = 0; bool day = true; String advice; time_t at = 0; };
 
 enum { S_PARTNACH, S_HARRAS, NSOURCES };
 const char* SOURCE_NAME[NSOURCES] = { "Partnachplatz", "Harras" };
@@ -135,9 +141,18 @@ const char* GROUP_NAME[NGROUPS] = { "U-Bahn", "bus", "S-Bahn", "regional" };
 int sourceOf(int group) { return group <= G_BUS ? S_PARTNACH : S_HARRAS; }
 
 // ================= state =================
+// Private settings, stored on the board only (serial commands, see tools/set_places.py).
+int walkUbahn = 0, walkBus = 0, walkHarras = 0;      // minutes from the door; departures sooner than this are hidden
+int morningFrom = 0, morningTo = 0;                  // weekday hours when routes are the default screen
+Weather weather;
+std::vector<String> alerts[NSOURCES];                // disruption headlines from the last fetch
+unsigned long awakeUntilMs = 0;                      // a button was pressed at night
+time_t drawAt = 0;                                   // the time the screen being drawn is for
+bool onSchedule = false;                             // drawing ahead for the next minute
+String preview;                                      // "night" forces the sleeping screen, for checking it
 String homePos;
 Place places[NPLACES];
-unsigned long routesUntilMs = 0;                     // non-zero while the route screen is showing
+unsigned long toggledUntilMs = 0;                    // non-zero while D2 shows the other screen
 int failCount = 0;
 time_t lastOk = 0;
 String lastErr = "none";
@@ -156,9 +171,17 @@ const size_t FRAME_BYTES = 800 * 480 / 8;
 
 volatile bool btnFlag[3] = { false, false, false };
 const int BTN_PINS[3] = { BTN_REFRESH, BTN_VIEW, BTN_INFO };
-void IRAM_ATTR onBtn0() { btnFlag[0] = true; }
-void IRAM_ATTR onBtn1() { btnFlag[1] = true; }
-void IRAM_ATTR onBtn2() { btnFlag[2] = true; }
+// A press is a fall after 50 ms of quiet, so contact bounce on release doesn't count as another.
+// It's remembered even if the button is let go while the board is busy.
+volatile uint32_t btnEdgeMs[3] = { 0, 0, 0 };
+void IRAM_ATTR buttonEdge(int i) {
+  uint32_t ms = millis();
+  if (!digitalRead(BTN_PINS[i]) && ms - btnEdgeMs[i] > 50) btnFlag[i] = true;
+  btnEdgeMs[i] = ms;
+}
+void IRAM_ATTR onBtn0() { buttonEdge(0); }
+void IRAM_ATTR onBtn1() { buttonEdge(1); }
+void IRAM_ATTR onBtn2() { buttonEdge(2); }
 
 
 // ================= helpers =================
@@ -174,7 +197,15 @@ String fitText(String s, int maxW) {
   return s + ".";
 }
 
+// The fonts stop at Latin-1, so typographic dashes and quotes are swapped for plain ones.
+String plain(String s) {
+  const char* swaps[][2] = { { "–", "-" }, { "—", "-" }, { "„", "\"" }, { "“", "\"" }, { "”", "\"" }, { "’", "'" }, { "…", "..." } };
+  for (auto& w : swaps) s.replace(w[0], w[1]);
+  return s;
+}
+
 String shortName(String s) {
+  s = plain(s);
   int comma = s.indexOf(',');
   if (comma > 0) s = s.substring(0, comma);
   s.replace("München Hbf", "Hauptbahnhof");
@@ -280,7 +311,7 @@ bool fetchJson(const String& url, JsonDocument& doc, JsonDocument& filter, Strin
     DeserializationError e = deserializeJson(doc, body, DeserializationOption::Filter(filter),
                                              DeserializationOption::NestingLimit(24));
     if (e) err = String("bad data from MVV (") + e.c_str() + ")";
-    else if (!doc[expect].is<JsonArray>()) err = String("MVV sent no ") + expect;
+    else if (doc[expect].isNull()) err = String("MVV sent no ") + expect;
     else ok = true;
   } else if (code > 0) {
     err = "MVV error HTTP " + String(code);
@@ -289,6 +320,17 @@ bool fetchJson(const String& url, JsonDocument& doc, JsonDocument& filter, Strin
   }
   http.end();
   return ok;
+}
+
+// Keeps each headline once. Some are only a line name and an end time, which says nothing.
+void addAlert(int source, String text) {
+  text = plain(text);
+  text.trim();
+  int colon = text.indexOf(':');
+  String rest = text.substring(colon + 1);
+  rest.trim();
+  if (!rest.length() || rest.startsWith("(")) return;
+  if (std::find(alerts[source].begin(), alerts[source].end(), text) == alerts[source].end()) alerts[source].push_back(text);
 }
 
 // Fetches one stop and sorts its departures into the lists. Retries once.
@@ -302,6 +344,13 @@ bool fetchStop(int source, String& err) {
   f["transportation"]["number"] = true;
   f["transportation"]["destination"]["name"] = true;
   f["transportation"]["product"]["class"] = true;
+  JsonObject info = f["infos"].add<JsonObject>();
+  info["type"] = true;
+  info["priority"] = true;
+  info["infoLinks"].add<JsonObject>()["subtitle"] = true;
+  JsonObject hint = f["hints"].add<JsonObject>();
+  hint["type"] = true;
+  hint["content"] = true;
   String url = String(EFA_URL) + SOURCE_QUERY[source];
   JsonDocument doc;
   if (!fetchJson(url, doc, filter, err)) {
@@ -311,6 +360,17 @@ bool fetchStop(int source, String& err) {
   }
 
   for (int g = 0; g < NGROUPS; g++) if (sourceOf(g) == source) lists[g].clear();
+  alerts[source].clear();
+  for (JsonObject ev : doc["stopEvents"].as<JsonArray>()) {
+    for (JsonObject i : ev["infos"].as<JsonArray>()) {
+      String priority = i["priority"] | "";
+      if (priority != "high" && priority != "veryHigh") continue;
+      addAlert(source, i["infoLinks"][0]["subtitle"] | "");
+    }
+    for (JsonObject h : ev["hints"].as<JsonArray>())
+      if (String(h["type"] | "") == "RTIncidentCall")
+        addAlert(source, String(ev["transportation"]["number"] | "") + ": " + (h["content"] | ""));
+  }
 
   for (JsonObject ev : doc["stopEvents"].as<JsonArray>()) {
     if (ev["isCancelled"] | false) continue;         // cancelled trips aren't listed
@@ -341,7 +401,7 @@ void drawCard(int x, int y, int w, int h) {
 // No background box, and no library centring: both measure to the tallest accented letter,
 // which pushes text low and out of badges.
 void drawText(const String& s, int x, int cy, const GFXfont* font, int datum = L_BASELINE, int color = TFT_BLACK) {
-  int capHeight = font == &Bold24 ? 33 : font == &Bold18 ? 25 : font == &Bold9 || font == &Sans9 ? 13 : 17;
+  int capHeight = font == &Bold36 ? 50 : font == &Bold24 ? 33 : font == &Bold18 ? 25 : font == &Bold9 || font == &Sans9 ? 13 : 17;
   epaper.setTextColor(color);
   epaper.setTextDatum(datum);
   epaper.setFreeFont(font);
@@ -369,27 +429,6 @@ int drawLogo(int group, int x, int cy) {
   return w;
 }
 
-// The next departures from each side of the stop, in turn, so both directions are always listed.
-std::vector<Dep> pickRows(const std::vector<Dep>& v) {
-  std::vector<String> platforms;
-  for (const Dep& d : v)
-    if (std::find(platforms.begin(), platforms.end(), d.platform) == platforms.end()) platforms.push_back(d.platform);
-  std::vector<Dep> out;
-  for (int round = 0; round < ROWS && (int)out.size() < ROWS; round++)
-    for (const String& p : platforms) {
-      int seen = 0;
-      for (const Dep& d : v)
-        if (d.platform == p && seen++ == round) {
-          if ((int)out.size() < ROWS) out.push_back(d);
-          break;
-        }
-    }
-  std::stable_sort(out.begin(), out.end(), [](const Dep& x, const Dep& y) {
-    return x.platform == y.platform ? x.when < y.when : x.platform < y.platform;
-  });
-  return out;
-}
-
 // Trains that leave together and split later are listed once, e.g. "RB 55/56/57  Schliersee/Lenggries/Tegernsee".
 std::vector<Dep> mergeCoupled(std::vector<Dep> v) {
   std::stable_sort(v.begin(), v.end(), [](const Dep& x, const Dep& y) { return x.route < y.route; });
@@ -408,85 +447,268 @@ std::vector<Dep> mergeCoupled(std::vector<Dep> v) {
   return out;
 }
 
-String countdown(const Dep& d, time_t now) {
-  int mins = (int)(d.when - now) / 60;
-  if (mins < 1) return "now";
-  if (mins >= 60) return hhmm(d.when);
-  return String(mins) + " min";
-}
-
-// The line number, if every departure in the list shares one; otherwise "" and each row names its own.
+// The line number, if every departure in the list shares one; otherwise "".
 String commonRoute(const std::vector<Dep>& v) {
   if (v.empty()) return "";
   for (const Dep& d : v) if (d.route != v[0].route) return "";
   return v[0].route;
 }
 
-// Departure rows: destination on the left, time on the right, a rule between the two directions.
-// Regional trains show clock times and their line numbers.
-void drawRows(int x, int y, int w, int rowH, int group, const std::vector<Dep>& all, bool haveData, time_t now) {
-  std::vector<Dep> v = pickRows(all);
+// One row per destination and side of the stop, with its next departures. At most `maxRows`,
+// taking both sides in turn so neither direction is crowded out.
+std::vector<Row> makeRows(const std::vector<Dep>& v, int maxRows, int maxTimes) {
+  std::vector<Row> all;
+  for (const Dep& d : v) {                           // v is soonest first
+    Row* row = nullptr;
+    for (Row& r : all) if (r.first.platform == d.platform && r.first.dest == d.dest) row = &r;
+    if (!row) { all.push_back({ d, {} }); row = &all.back(); }
+    if ((int)row->times.size() < maxTimes) row->times.push_back(d.when);
+  }
+  std::vector<String> sides;
+  for (const Row& r : all)
+    if (std::find(sides.begin(), sides.end(), r.first.platform) == sides.end()) sides.push_back(r.first.platform);
+  std::vector<Row> out;
+  for (int round = 0; round < maxRows; round++)
+    for (const String& side : sides) {
+      int seen = 0;
+      for (const Row& r : all)
+        if (r.first.platform == side && seen++ == round) {
+          if ((int)out.size() < maxRows) out.push_back(r);
+          break;
+        }
+    }
+  std::stable_sort(out.begin(), out.end(), [](const Row& x, const Row& y) {
+    return x.first.platform == y.first.platform ? x.first.when < y.first.when : x.first.platform < y.first.platform;
+  });
+  return out;
+}
+
+// "9 · 12 min": big numbers, small unit. Draws from x, or ends at x when rightAligned.
+// Regional trains (clock) and anything an hour or more away show the time of day. Returns the width.
+int drawTimes(const std::vector<time_t>& times, int x, int cy, const GFXfont* big, bool clock, bool rightAligned, time_t now) {
+  std::vector<String> parts;
+  std::vector<const GFXfont*> fonts;
+  bool unit = false;
+  for (int i = 0; i < (int)times.size(); i++) {
+    int mins = (int)(times[i] - now) / 60;
+    String t = clock || mins >= 60 ? hhmm(times[i]) : mins < 1 ? String("now") : String(mins);
+    unit = !clock && mins >= 1 && mins < 60;
+    if (i) { parts.push_back("·"); fonts.push_back(&Sans12); }
+    parts.push_back(t);
+    fonts.push_back(t == "now" && big == &Bold24 ? &Bold18 : big);   // the largest font has digits only
+  }
+  if (unit) { parts.push_back("min"); fonts.push_back(&Sans12); }
+  const int space = 7;
+  int w = -space;
+  for (int i = 0; i < (int)parts.size(); i++) w += textW(parts[i], fonts[i]) + space;
+  int cx = rightAligned ? x - w : x;
+  for (int i = 0; i < (int)parts.size(); i++) {
+    // small text sits on the same baseline as the numbers
+    int drop = fonts[i] == &Sans12 && big != &Sans12 ? (big == &Bold24 ? 8 : big == &Bold18 ? 4 : 0) : 0;
+    drawText(parts[i], cx, cy + drop, fonts[i]);
+    cx += textW(parts[i], fonts[i]) + space;
+  }
+  return w;
+}
+
+// Partnachplatz: one large block per direction. A big countdown to the next departure, the two
+// after it alongside, naming their destination only when it differs.
+void drawDirections(int x, int y, int w, int h, const std::vector<Dep>& v, bool haveData, time_t now) {
   if (!haveData || v.empty()) {
-    drawText(haveData ? "No departures listed" : "No data", x, y + rowH / 2, &Sans12);
+    drawText(haveData ? "Nothing coming up" : "No data", x, y + 20, &Sans12);
     return;
   }
-  bool regio = group == G_REGIO;
-  bool nameRows = !regio && !commonRoute(v).length();
-  for (int i = 0; i < (int)v.size(); i++) {
-    const Dep& d = v[i];
-    if (i && d.platform != v[i - 1].platform) {
-      epaper.drawFastHLine(x, y + 1, w, TFT_BLACK);
-      y += 4;
-    }
-    int cy = y + rowH / 2;
-    String t = regio ? hhmm(d.when) : countdown(d, now);
-    int tw = textW(t, &Bold18);
-    drawText(t, x + w, cy, &Bold18, R_BASELINE);
-    int room = w - max(tw, regio ? 90 : 0) - 10;
-    if (regio) {
-      int labelW = textW(d.route, &Bold9) + 10;
-      if (labelW + textW(d.dest, &Sans12) <= room) {  // "RB 58  Holzkirchen" on one line
-        drawText(d.route, x, cy + 2, &Bold9);
-        drawText(d.dest, x + labelW, cy, &Sans12);
-      } else {                                        // long split-train destinations go underneath
-        drawText(fit(d.route, room, &Bold9), x, cy - 8, &Bold9);
-        drawText(fit(d.dest, room, &Sans9), x, cy + 9, &Sans9);
-      }
+  std::vector<String> sides;
+  for (const Dep& d : v)
+    if (std::find(sides.begin(), sides.end(), d.platform) == sides.end()) sides.push_back(d.platform);
+  std::sort(sides.begin(), sides.end(), [](const String& a, const String& b) { return a < b; });
+  bool nameRoutes = !commonRoute(v).length();
+  int blockH = h / 2;
+  for (int k = 0; k < (int)sides.size() && k < 2; k++, y += blockH) {
+    std::vector<Dep> next;
+    for (const Dep& d : v) if (d.platform == sides[k] && next.size() < 3) next.push_back(d);
+    const Dep& first = next[0];
+    if (k) epaper.drawFastHLine(x, y, w, TFT_BLACK);
+    drawText(fit(nameRoutes ? first.route + "  " + first.dest : first.dest, w, &Bold18), x, y + 22, &Bold18);
+
+    int cy = y + blockH - 36;
+    // smaller later times when one of them has to name another destination
+    bool named = false;
+    for (const Dep& d : next) named |= d.dest != first.dest || (nameRoutes && d.route != first.route);
+    int bigW = 90;
+    int mins = (int)(first.when - now) / 60;
+    if (mins < 1) {
+      drawText("now", x, cy, &Bold18);
     } else {
-      String name = nameRows ? d.route + "  " + d.dest : d.dest;
-      drawText(fit(name, room, &Sans12), x, cy, &Sans12);
+      String big = mins >= 60 ? hhmm(first.when) : String(mins);
+      drawText(big, x, cy, &Bold36);
+      bigW = textW(big, &Bold36) + (mins < 60 ? 8 + textW("min", &Sans12) : 0);
+      if (mins < 60) drawText("min", x + textW(big, &Bold36) + 8, cy + 16, &Sans12);
     }
-    y += rowH;
+
+    for (int i = 1; i < (int)next.size(); i++) {
+      int ry = cy - 14 + (i - 1) * 31;
+      int tw = drawTimes({ next[i].when }, x + w, ry, named ? &Bold12 : &Bold18, false, true, now);
+      String note = next[i].dest != first.dest ? next[i].dest : String("");
+      if (nameRoutes && next[i].route != first.route) note = next[i].route + " " + note;
+      if (note.length()) drawText(fit(note, w - tw - bigW - 22, &Sans9), x + w - tw - 10, ry + 3, &Sans9, R_BASELINE);
+    }
   }
 }
 
-// Logo, stop name and, when there is only one, the line number. Underlined across the card.
+// Harras S-Bahn, compact: one row each way with the next two trains.
+void drawStrip(int x, int y, int w, const std::vector<Dep>& v, bool haveData, time_t now) {
+  std::vector<Row> rows = makeRows(v, 2, 2);
+  if (!haveData || rows.empty()) {
+    drawText(haveData ? "Nothing coming up" : "No data", x, y + 18, &Sans12);
+    return;
+  }
+  bool nameRoutes = !commonRoute(v).length();
+  for (const Row& r : rows) {
+    int tw = drawTimes(r.times, x + w, y + 17, &Bold12, false, true, now);
+    String name = nameRoutes ? r.first.route + "  " + r.first.dest : r.first.dest;
+    const GFXfont* font = textW(name, &Sans12) <= w - tw - 10 ? &Sans12 : &Sans9;
+    drawText(fit(name, w - tw - 10, font), x, y + 17, font);
+    y += 35;
+  }
+}
+
+// Regional trains, compact: the next one each way with its line numbers and time of day.
+void drawRegio(int x, int y, int w, const std::vector<Dep>& v, bool haveData, time_t now) {
+  std::vector<Row> rows = makeRows(v, 2, 1);
+  if (!haveData || rows.empty()) {
+    drawText(haveData ? "Nothing coming up" : "No data", x, y + 18, &Sans12);
+    return;
+  }
+  for (const Row& r : rows) {
+    int cy = y + 17;
+    int room = w - drawTimes(r.times, x + w, cy, &Bold12, true, true, now) - 12;
+    int labelW = textW(r.first.route, &Bold9) + 10;
+    if (labelW + textW(r.first.dest, &Sans12) <= room) {
+      drawText(r.first.route, x, cy + 2, &Bold9);
+      drawText(r.first.dest, x + labelW, cy, &Sans12);
+    } else {                                          // long split-train destinations go underneath
+      drawText(fit(r.first.route, room, &Bold9), x, cy - 8, &Bold9);
+      drawText(fit(r.first.dest, room, &Sans9), x, cy + 9, &Sans9);
+    }
+    y += 35;
+  }
+}
+
+// One badge naming the line (or the mode, when several lines share the list), then the stop.
 void drawHeader(int x, int y, int w, int group, const char* title, const String& route) {
-  int logoW = drawLogo(group, x + 12, y + 26);
-  drawText(title, x + 12 + logoW + 12, y + 27, &Bold12);
-  drawText(route, x + w - 14, y + 27, &Bold12, R_BASELINE);
-  epaper.drawFastHLine(x + 12, y + 48, w - 24, TFT_BLACK);
+  int logoW;
+  if (route.length() && group != G_REGIO) {
+    Leg leg = { group == G_UBAHN ? 2 : group == G_SBAHN ? 1 : 5, route, "", 0, 0, 0 };
+    logoW = drawLineBadge(leg, x + 12, y + 24);
+  } else {
+    logoW = drawLogo(group, x + 12, y + 24);
+  }
+  drawText(title, x + 12 + logoW + 12, y + 25, &Bold12);
+  epaper.drawFastHLine(x + 12, y + 45, w - 24, TFT_BLACK);
 }
 
-// Date and time of the shown data on the left; last problem and version on the right.
-void drawFooterLine(time_t dataTime) {
-  epaper.setTextColor(TFT_BLACK);
-  epaper.setFreeFont(&Sans9);
-  epaper.setTextDatum(ML_DATUM);
-  epaper.drawString(dateText(dataTime) + "   |   Updated " + hhmm(dataTime), MARGIN + 4, FOOTER_Y);
-  epaper.setFreeFont(&Sans9);
-  epaper.setTextDatum(MR_DATUM);
-  String ver = "v" + String(FW_VERSION) + (channel == "beta" ? " beta" : "");
-  int verW = epaper.textWidth(ver);
-  epaper.drawString(ver, 800 - MARGIN - 4, FOOTER_Y);
-  if (failCount > 0) {
-    epaper.setFreeFont(&Sans9);
-    epaper.drawString(fitText("! " + lastErr, 400), 800 - MARGIN - 4 - verW - 12, FOOTER_Y);
+// ---- weather
+void drawCloud(int x, int y) {
+  epaper.fillCircle(x + 9, y + 14, 7, TFT_BLACK);
+  epaper.fillCircle(x + 18, y + 10, 10, TFT_BLACK);
+  epaper.fillCircle(x + 27, y + 15, 6, TFT_BLACK);
+  epaper.fillRect(x + 9, y + 14, 19, 8, TFT_BLACK);
+}
+
+// 34 x 30 px icon for a WMO weather code.
+void drawWeatherIcon(int x, int y, int code, bool day) {
+  bool snow = (code >= 71 && code <= 77) || code == 85 || code == 86;
+  bool rain = (code >= 51 && code <= 67) || (code >= 80 && code <= 82) || code >= 95;
+  if (code <= 1) {
+    if (day) {
+      epaper.fillCircle(x + 17, y + 15, 7, TFT_BLACK);
+      const int rays[8][4] = { {17,1,17,4}, {17,26,17,29}, {3,15,6,15}, {28,15,31,15},
+                               {7,5,9,7}, {25,23,27,25}, {7,25,9,23}, {25,7,27,5} };
+      for (auto& r : rays) stroke(x + r[0], y + r[1], x + r[2], y + r[3]);
+    } else {
+      epaper.fillCircle(x + 17, y + 15, 12, TFT_BLACK);
+      epaper.fillCircle(x + 23, y + 11, 10, TFT_WHITE);
+    }
+    return;
+  }
+  if (code == 45 || code == 48) {
+    for (int i = 0; i < 4; i++) stroke(x + 4 + (i % 2) * 4, y + 6 + i * 6, x + 26 + (i % 2) * 4, y + 6 + i * 6);
+    return;
+  }
+  drawCloud(x, y);
+  for (int i = 0; i < 3 && (rain || snow); i++) {
+    if (snow) epaper.fillCircle(x + 9 + i * 9, y + 27 + (i % 2) * 2, 2, TFT_BLACK);
+    else stroke(x + 11 + i * 9, y + 25, x + 8 + i * 9, y + 29);
   }
 }
 
+// Clock and date on the left (or how old the data is, if updates are failing); weather on the right.
+void drawFooterLine(time_t dataTime) {
+  time_t now = drawAt;
+  const int cy = 461;
+  drawText(hhmm(now), MARGIN + 4, cy, &Bold18);
+  int x = MARGIN + 4 + textW(hhmm(now), &Bold18) + 14;
+  drawText(failCount > 0 ? "! Departures from " + hhmm(dataTime) : dateText(now), x, cy + 4, &Sans12);
+
+  if (!weather.ok || now - weather.at > 3 * 3600) return;
+  String temp = String(weather.temp) + "°";
+  int right = 800 - MARGIN - 4;
+  if (weather.advice.length()) {
+    drawText(weather.advice, right, cy + 4, &Sans12, R_BASELINE);
+    right -= textW(weather.advice, &Sans12) + 16;
+  }
+  drawText(temp, right, cy, &Bold18, R_BASELINE);
+  drawWeatherIcon(right - textW(temp, &Bold18) - 44, cy - 16, weather.code, weather.day);
+}
+
+// The first disruption headline, and how many more there are.
+void drawAlert(int y, const std::vector<String>& list) {
+  epaper.fillCircle(MARGIN + 14, y, 12, TFT_BLACK);
+  drawText("!", MARGIN + 14, y, &Bold12, C_BASELINE, TFT_WHITE);
+  String more = list.size() > 1 ? "+" + String(list.size() - 1) + " more" : String("");
+  int moreW = more.length() ? textW(more, &Bold9) + 12 : 0;
+  String text = list[0];
+  int room = FULL_W - 38 - moreW;
+  int paren = text.lastIndexOf(" (");
+  if (textW(text, &Sans12) > room && paren > 0) text = text.substring(0, paren);   // drop "(bis ca. ...)"
+  const GFXfont* font = textW(text, &Sans12) <= room ? &Sans12 : &Sans9;
+  drawText(fit(text, room, font), MARGIN + 34, y, font);
+  if (more.length()) drawText(more, 800 - MARGIN - 4, y, &Bold9, R_BASELINE);
+}
+
+void drawSleeping() {
+  epaper.fillScreen(TFT_WHITE);
+  epaper.fillCircle(380, 180, 80, TFT_BLACK);       // moon
+  epaper.fillCircle(420, 152, 70, TFT_WHITE);
+  drawText("z", 452, 190, &Bold12);
+  drawText("z", 478, 160, &Bold18);
+  drawText("Z", 510, 120, &Bold18);
+  char until[24];
+  snprintf(until, sizeof(until), "Sleeping until %02d:00", NIGHT_TO);
+  drawText(until, 400, 325, &Bold18, C_BASELINE);
+  drawText("Press any button for departures", 400, 375, &Sans12, C_BASELINE);
+  showOnTime();
+}
 
 // ================= drawing: screens =================
+void show();
+
+// Holds a screen drawn ahead of time until it can appear as the minute turns.
+void showOnTime() {
+  while (onSchedule && time(nullptr) < drawAt - PANEL_SEC && !btnFlag[0] && !btnFlag[1] && !btnFlag[2]) {
+    esp_task_wdt_reset();
+    delay(50);
+  }
+  show();
+}
+
+// When to start the next scheduled update.
+unsigned long nextStartMs() {
+  int wait = (60 - LEAD_SEC - (int)(time(nullptr) % 60) + 60) % 60;
+  return millis() + (wait < 2 ? wait + 60 : wait) * 1000UL;
+}
+
 // Sends the frame buffer to the panel. Partial updates cover only the changed rectangle and
 // don't flash; a full update is forced periodically and after a restart to clear ghosting.
 void show() {
@@ -531,34 +753,44 @@ void messageScreen(const String& line1, const String& line2) {
 
 void drawDepartures(time_t now) {
   time_t dataTime = failCount > 0 && lastOk ? lastOk : now;
-  std::vector<Dep> cur[NGROUPS];                     // cached data minus what has already left
+  const int walk[NGROUPS] = { walkUbahn, walkBus, walkHarras, walkHarras };
+  std::vector<Dep> cur[NGROUPS];                     // cached data minus what can't be caught any more
   bool have[NGROUPS];
   for (int g = 0; g < NGROUPS; g++) {
     int s = sourceOf(g);
     have[g] = fetchedAt[s] && now - fetchedAt[s] <= (time_t)STALE_MAX_SEC;
     for (const Dep& d : lists[g])
-      if (have[g] && d.when >= now - 20) cur[g].push_back(d);
+      if (have[g] && d.when >= now + walk[g] * 60 - 20) cur[g].push_back(d);
   }
   cur[G_REGIO] = mergeCoupled(cur[G_REGIO]);
+
+  std::vector<String> notes;
+  for (int s = 0; s < NSOURCES; s++)
+    if (fetchedAt[s] && now - fetchedAt[s] <= (time_t)STALE_MAX_SEC)
+      notes.insert(notes.end(), alerts[s].begin(), alerts[s].end());
+  // Partnachplatz gets the space; Harras is a strip. Cards give up some height for a disruption.
+  int topY = 8, lowH = 124;
+  int lowY = (notes.empty() ? 442 : 410) - lowH, topH = lowY - 8 - topY;
 
   epaper.fillScreen(TFT_WHITE);
   for (int g = G_UBAHN; g <= G_BUS; g++) {
     int x = MARGIN + g * (HALF_W + GAP);
-    drawCard(x, TOP_Y, HALF_W, TOP_H);
-    drawHeader(x, TOP_Y, HALF_W, g, SOURCE_NAME[S_PARTNACH], commonRoute(pickRows(cur[g])));
-    drawRows(x + 14, TOP_Y + 52, HALF_W - 28, 38, g, cur[g], have[g], now);
+    drawCard(x, topY, HALF_W, topH);
+    drawHeader(x, topY, HALF_W, g, SOURCE_NAME[S_PARTNACH], commonRoute(cur[g]));
+    drawDirections(x + 14, topY + 50, HALF_W - 28, topH - 54, cur[g], have[g], now);
   }
 
-  drawCard(MARGIN, LOW_Y, FULL_W, LOW_H);
+  drawCard(MARGIN, lowY, FULL_W, lowH);
   int split = MARGIN + SBAHN_W;
-  drawHeader(MARGIN, LOW_Y, SBAHN_W, G_SBAHN, SOURCE_NAME[S_HARRAS], commonRoute(pickRows(cur[G_SBAHN])));
-  drawHeader(split, LOW_Y, FULL_W - SBAHN_W, G_REGIO, "Regional", "");
-  epaper.drawFastVLine(split, LOW_Y + 10, LOW_H - 20, TFT_BLACK);
-  drawRows(MARGIN + 14, LOW_Y + 52, SBAHN_W - 28, 37, G_SBAHN, cur[G_SBAHN], have[G_SBAHN], now);
-  drawRows(split + 14, LOW_Y + 52, FULL_W - SBAHN_W - 28, 37, G_REGIO, cur[G_REGIO], have[G_REGIO], now);
+  drawHeader(MARGIN, lowY, SBAHN_W, G_SBAHN, SOURCE_NAME[S_HARRAS], commonRoute(cur[G_SBAHN]));
+  drawHeader(split, lowY, FULL_W - SBAHN_W, G_REGIO, "Regional", "");
+  epaper.drawFastVLine(split, lowY + 10, lowH - 20, TFT_BLACK);
+  drawStrip(MARGIN + 14, lowY + 47, SBAHN_W - 28, cur[G_SBAHN], have[G_SBAHN], now);
+  drawRegio(split + 14, lowY + 47, FULL_W - SBAHN_W - 28, cur[G_REGIO], have[G_REGIO], now);
 
+  if (!notes.empty()) drawAlert(427, notes);
   drawFooterLine(dataTime);
-  show();
+  showOnTime();
 }
 
 void drawInfo(time_t now) {
@@ -615,7 +847,14 @@ bool fetchRoute(const Place& place, Route& best, String& err) {
   leg["destination"]["name"] = true;
   leg["destination"]["arrivalTimePlanned"] = true;
   leg["destination"]["arrivalTimeEstimated"] = true;
-  String url = String(TRIP_URL) + "&name_origin=" + coordParam(homePos) + "&name_destination=" + coordParam(place.pos);
+
+  // Ask from a few minutes ago: MVV assumes a slower walk to the first stop than you take.
+  time_t from = time(nullptr) - 180;
+  struct tm lt;
+  localtime_r(&from, &lt);
+  char when[40];
+  strftime(when, sizeof(when), "&itdDate=%Y%m%d&itdTime=%H%M", &lt);
+  String url = String(TRIP_URL) + when + "&name_origin=" + coordParam(homePos) + "&name_destination=" + coordParam(place.pos);
   JsonDocument doc;
   if (!fetchJson(url, doc, filter, err, "journeys", true)) {
     esp_task_wdt_reset();
@@ -627,22 +866,48 @@ bool fetchRoute(const Place& place, Route& best, String& err) {
   for (JsonObject journey : doc["journeys"].as<JsonArray>()) {
     Route r;
     bool cancelled = false;
-    int buses = 0;
     for (JsonObject l : journey["legs"].as<JsonArray>()) {
       Leg g;
       g.cls = l["transportation"]["product"]["class"] | 100;
       g.line = l["transportation"]["number"] | "";
       g.to = shortName(l["destination"]["name"] | "");
       g.mins = ((l["duration"] | 0) + 59) / 60;
-      time_t dep = parseUtc(l["origin"]["departureTimeEstimated"] | (l["origin"]["departureTimePlanned"] | ""));
-      time_t arr = parseUtc(l["destination"]["arrivalTimeEstimated"] | (l["destination"]["arrivalTimePlanned"] | ""));
-      if (r.legs.empty()) r.leave = dep;
-      r.arrive = arr;
+      g.dep = parseUtc(l["origin"]["departureTimeEstimated"] | (l["origin"]["departureTimePlanned"] | ""));
+      g.arr = parseUtc(l["destination"]["arrivalTimeEstimated"] | (l["destination"]["arrivalTimePlanned"] | ""));
       cancelled |= l["isCancelled"] | false;
-      buses += isBus(g.cls);
       r.legs.push_back(g);
     }
-    if (cancelled || r.legs.empty() || !r.arrive || r.leave < now - 60) continue;
+    if (cancelled || r.legs.empty()) continue;
+    r.leave = r.legs.front().dep;
+    r.arrive = r.legs.back().arr;
+
+    // Your own walk from your stop: replaces whatever MVV does after getting off there.
+    for (int i = 0; place.exitStop.length() && i < (int)r.legs.size(); i++) {
+      if (isWalk(r.legs[i].cls) || r.legs[i].to != place.exitStop) continue;
+      bool ridesAfter = false;
+      for (int j = i + 1; j < (int)r.legs.size(); j++) ridesAfter |= !isWalk(r.legs[j].cls);
+      time_t there = r.legs[i].arr + place.exitMins * 60;
+      if (ridesAfter && there >= r.arrive) continue;
+      r.legs.resize(i + 1);
+      r.legs.push_back({ 100, "", "", place.exitMins, r.legs[i].arr, there });
+      r.arrive = there;
+    }
+
+    // Your own walk to the first stop.
+    if (r.legs.size() > 1 && isWalk(r.legs[0].cls)) {
+      const Leg& ride = r.legs[1];
+      int mine = r.legs[0].to == SOURCE_NAME[S_HARRAS] ? walkHarras
+               : r.legs[0].to != SOURCE_NAME[S_PARTNACH] ? 0
+               : isBus(ride.cls) ? walkBus : walkUbahn;
+      if (mine) {
+        r.legs[0].mins = mine;
+        r.leave = ride.dep - mine * 60;
+      }
+    }
+
+    if (!r.arrive || r.leave < now - 30) continue;
+    int buses = 0;
+    for (const Leg& g : r.legs) buses += isBus(g.cls);
     time_t score = r.arrive + buses * BUS_PENALTY_SEC;
     if (!best.ok || score < bestScore || (score == bestScore && r.leave > best.leave)) {
       best = r;
@@ -687,59 +952,72 @@ int drawLineBadge(const Leg& leg, int x, int cy) {
   return w;
 }
 
-// walking man > U6 > U2 > walking man. Walks while changing aren't shown.
-void drawChain(const Route& r, int x, int cy) {
-  bool first = true;
-  for (int i = 0; i < (int)r.legs.size(); i++) {
-    const Leg& g = r.legs[i];
-    if (isWalk(g.cls) && i != 0 && i != (int)r.legs.size() - 1) continue;
-    if (!first) {                                    // chevron
-      stroke(x + 8, cy - 7, x + 15, cy);
-      stroke(x + 15, cy, x + 8, cy + 7);
-      x += 28;
-    }
-    first = false;
-    if (isWalk(g.cls)) {
-      drawWalker(x, cy);
-      String m = String(g.mins) + "'";
-      drawText(m, x + 27, cy + 8, &Sans9);
-      x += 30 + textW(m, &Sans9) + 4;
-    } else {
-      x += drawLineBadge(g, x, cy) + 4;
+// Centred caption under a timeline step, on two lines if needed (split at a space or hyphen).
+void drawCaption(const String& text, int cx, int y, int w) {
+  String first = text, second;
+  if (textW(text, &Sans9) > w) {
+    for (int i = text.length() - 1; i > 0; i--) {
+      if (text[i] != ' ' && text[i] != '-') continue;
+      String head = text.substring(0, text[i] == '-' ? i + 1 : i);
+      if (textW(head, &Sans9) > w) continue;
+      first = head;
+      second = text.substring(i + 1);
+      break;
     }
   }
+  drawText(fit(first, w, &Sans9), cx, y, &Sans9, C_BASELINE);
+  if (second.length()) drawText(fit(second, w, &Sans9), cx, y + 19, &Sans9, C_BASELINE);
 }
 
-// "Walk to <stop>  ·  <line> to <stop>  ·  walk N min", wrapped onto two lines.
-void drawSteps(const Route& r, int x, int cy, int maxW) {
-  std::vector<String> steps;
+// Timeline: walking man > U6 > U2 > walking man, each with where it takes you underneath.
+// Walks while changing aren't shown.
+void drawTimeline(const Route& r, int x, int cy, int w) {
+  std::vector<int> shown;
   int n = r.legs.size();
-  for (int i = 0; i < n; i++) {
+  for (int i = 0; i < n; i++)
+    if (!isWalk(r.legs[i].cls) || i == 0 || i == n - 1) shown.push_back(i);
+  int step = w / shown.size();
+  for (int k = 0; k < (int)shown.size(); k++) {
+    int i = shown[k], cx = x + step * k + step / 2;
     const Leg& g = r.legs[i];
-    if (!isWalk(g.cls)) steps.push_back(g.line + " to " + g.to);
-    else if (n == 1 || i == n - 1) steps.push_back("walk " + String(g.mins) + " min");
-    else if (i == 0) steps.push_back("Walk to " + g.to);
-  }
-  String line;
-  int row = 0;
-  for (const String& step : steps) {
-    String joined = line.length() ? line + "  ·  " + step : step;
-    if (line.length() && row == 0 && textW(joined, &Sans12) > maxW) {
-      drawText(line, x, cy, &Sans12);
-      row = 1;
-      line = step;
-    } else {
-      line = joined;
+    String caption;
+    if (k) {                                         // chevron between steps
+      int mx = x + step * k - 4;
+      stroke(mx, cy - 7, mx + 7, cy);
+      stroke(mx + 7, cy, mx, cy + 7);
     }
+    if (isWalk(g.cls)) {
+      drawWalker(cx - 12, cy);
+      caption = String(g.mins) + " min walk";
+      if (i == 0 && n > 1) caption = String(g.mins) + " min to " + g.to;
+    } else {
+      int badgeW = max(48, textW(g.line, &Bold12) + 22);
+      drawLineBadge(g, cx - badgeW / 2, cy);
+      caption = "to " + g.to;
+    }
+    drawCaption(caption, cx, cy + 34, step - 16);
   }
-  drawText(fit(line, maxW, &Sans12), x, cy + row * 28, &Sans12);
 }
 
-void drawRouteTitle(time_t now) {
+// The answer to "if I leave now": a big arrival time, ending at right.
+void drawArrival(const Route& r, int right, int cy) {
+  String t = hhmm(r.arrive);
+  drawText(t, right, cy, &Bold36, R_BASELINE);
+  drawText("arrive", right - textW(t, &Bold36) - 14, cy + 16, &Sans12, R_BASELINE);
+}
+
+// When to actually walk out of the door, for when nothing is leaving right away.
+String leaveText(const Route& r, time_t now) {
+  int mins = (int)(r.leave - now) / 60;
+  if (mins < 1) return "leave now";
+  if (mins >= 60) return "leave at " + hhmm(r.leave);
+  return "leave in " + String(mins) + " min";
+}
+
+void drawRouteTitle() {
   epaper.fillScreen(TFT_WHITE);
-  drawHouse(MARGIN + 6, 32);
-  drawText("If you leave now ...", MARGIN + 56, 33, &Bold18);
-  drawText(hhmm(now), 800 - MARGIN - 6, 33, &Bold18, R_BASELINE);
+  drawHouse(MARGIN + 6, 28);
+  drawText("If you leave now ...", MARGIN + 56, 29, &Bold18);
 }
 
 void showRoutes() {
@@ -754,30 +1032,76 @@ void showRoutes() {
       Serial.printf("[route] %d ok, %d legs, heap %u\n", i + 1, routes[i].legs.size(), ESP.getFreeHeap());
   }
 
-  time_t now = time(nullptr);
-  drawRouteTitle(now);
+  time_t now = drawAt;
+  drawRouteTitle();
   for (int i = 0; i < NPLACES; i++) {
-    int y = 62 + i * 196, h = 186, x = MARGIN, right = 800 - MARGIN - 20;
+    int y = 54 + i * 197, h = 190, x = MARGIN, right = 800 - MARGIN - 20;
     drawCard(x, y, FULL_W, h);
     const Route& r = routes[i];
     if (!homePos.length() || !places[i].pos.length()) {
       drawText("No place set up yet", x + 20, y + h / 2, &Sans12);
       continue;
     }
-    drawText(fit(places[i].label, 500, &Bold18), x + 20, y + 33, &Bold18);
+    drawText(fit(places[i].label, 470, &Bold18), x + 20, y + 31, &Bold18);
     if (!r.ok) {
       drawText(fit("Couldn't find a route: " + errors[i], FULL_W - 40, &Sans12), x + 20, y + 100, &Sans12);
       continue;
     }
-    drawText(hhmm(r.arrive), right, y + 36, &Bold24, R_BASELINE);
-    drawText("leave " + hhmm(r.leave), right, y + 74, &Sans12, R_BASELINE);
-    drawText(String((int)(r.arrive - now + 59) / 60) + " min from now", right, y + 99, &Sans9, R_BASELINE);
-    drawChain(r, x + 20, y + 83);
-    drawSteps(r, x + 20, y + 137, FULL_W - 40);
+    drawText(leaveText(r, now), x + 20, y + 66, &Sans12);
+    drawArrival(r, right, y + 40);
+    drawTimeline(r, x + 12, y + 108, FULL_W - 24);
   }
   drawFooterLine(now);
-  show();
+  showOnTime();
 }
+
+// ================= weather =================
+void fetchWeather() {
+  JsonDocument filter;
+  filter["current"] = true;
+  filter["hourly"] = true;
+  JsonDocument doc;
+  String err;
+  if (!fetchJson(WEATHER_URL, doc, filter, err, "current", true)) {
+    Serial.println("[weather] failed: " + err);
+    return;
+  }
+  weather.ok = true;
+  weather.at = time(nullptr);
+  weather.temp = lround(doc["current"]["temperature_2m"] | 0.0f);
+  weather.code = doc["current"]["weather_code"] | 0;
+  weather.day = (doc["current"]["is_day"] | 1) == 1;
+  weather.advice = "";
+  // the first of the next 12 hours when rain or snow is more likely than not
+  JsonArray chance = doc["hourly"]["precipitation_probability"];
+  for (int i = 0; i < (int)chance.size(); i++) {
+    if ((chance[i] | 0) < 50) continue;
+    int code = doc["hourly"]["weather_code"][i] | 0;
+    bool snow = (code >= 71 && code <= 77) || code == 85 || code == 86;
+    String at = String(doc["hourly"]["time"][i] | "").substring(11);
+    weather.advice = String(snow ? "Snow " : "Rain ") + (i == 0 ? String("now") : "from " + at) +
+                     (snow ? "" : " - take an umbrella");
+    break;
+  }
+  Serial.printf("[weather] %d deg, code %d %s\n", weather.temp, weather.code, weather.advice.c_str());
+}
+
+// ================= which screen =================
+bool isNight(time_t now) {
+  int h = localHour(now);
+  return h >= NIGHT_FROM || h < NIGHT_TO;
+}
+
+bool isMorning(time_t now) {
+  struct tm lt;
+  localtime_r(&now, &lt);
+  return lt.tm_wday >= 1 && lt.tm_wday <= 5 && lt.tm_hour >= morningFrom && lt.tm_hour < morningTo;
+}
+
+bool sleeping(time_t now) { return preview == "night" || (isNight(now) && millis() >= awakeUntilMs); }
+
+// Routes by default on weekday mornings, departures otherwise; D2 shows the other one.
+bool routesShowing(time_t now) { return isMorning(now) != (toggledUntilMs != 0); }
 
 // ================= refresh =================
 void refresh() {
@@ -806,7 +1130,7 @@ void refresh() {
   for (int g = 0; g < NGROUPS; g++) {
     Serial.printf("[mvv] %s: %u departures\n", GROUP_NAME[g], lists[g].size());
   }
-  drawDepartures(now);
+  drawDepartures(drawAt);
 }
 
 // ================= over-the-air updates =================
@@ -951,16 +1275,14 @@ void forgetWifi() {
 }
 
 void toggleRoutes() {
+  time_t now = time(nullptr);
   infoUntilMs = 0;
   nextRefreshMs = 0;
-  if (routesUntilMs) {
-    routesUntilMs = 0;
-    Serial.println("[button] D2: departures");
-    return;
-  }
-  routesUntilMs = millis() + ROUTES_SHOW_SEC * 1000UL;
-  Serial.println("[button] D2: routes");
-  drawRouteTitle(time(nullptr));
+  toggledUntilMs = toggledUntilMs ? 0 : millis() + ROUTES_SHOW_SEC * 1000UL;
+  bool routes = routesShowing(now);
+  Serial.println(routes ? "[button] D2: routes" : "[button] D2: departures");
+  if (!routes) return;
+  drawRouteTitle();
   drawText("Finding the best way ...", 400, 240, &Sans12, C_BASELINE);
   show();
 }
@@ -975,14 +1297,22 @@ void handleButtons() {
       if (i == 2 && millis() - t >= HOLD_FORGET_MS) forgetWifi();
       delay(20);
     }
-    if (millis() - t < 30) continue;                 // bounce
+    delay(60);
+    btnFlag[i] = false;                              // the contacts bouncing on release aren't a second press
     time_t now = time(nullptr);
+    if (sleeping(now)) {                             // at night every button just wakes the departures
+      Serial.println("[button] woken");
+      preview = "";
+      awakeUntilMs = millis() + ROUTES_SHOW_SEC * 1000UL;
+      toggledUntilMs = 0;
+      nextRefreshMs = 0;
+      continue;
+    }
     if (i == 0) {
       Serial.println("[button] D1: refresh and check for updates");
       infoUntilMs = 0;
       checkForUpdate();
       nextRefreshMs = 0;
-    } else if (i == 1) {
     } else if (i == 1) {
       toggleRoutes();
     } else {
@@ -998,6 +1328,10 @@ void handleButtons() {
 //   heartbeat <url>|off    override the compiled-in healthchecks.io URL for this board
 //   home <lat,lon>         where routes start (tools/set_places.py sets this and the places)
 //   place <1|2> <lat,lon> <label>
+//   exit <1|2> <min> <stop>  your walk from the stop where you get off
+//   walk <u> <bus> <harras>  minutes from the door; sooner departures are hidden
+//   morning <from> <to>    weekday hours when routes are the default screen
+//   preview night|off      check the sleeping screen
 //   routes                 same as pressing D2
 //   shot                   dump the screen (tools/screenshot.py)
 //   update                 check for an update now
@@ -1032,6 +1366,34 @@ void handleSerial() {
         prefs.putString(i ? "label2" : "label1", places[i].label);
         Serial.printf("[serial] place %d saved\n", i + 1);
       }
+    } else if (line.startsWith("walk ")) {             // walk <U-Bahn> <bus> <Harras> minutes
+      if (sscanf(line.c_str() + 5, "%d %d %d", &walkUbahn, &walkBus, &walkHarras) == 3) {
+        prefs.putInt("walkU", walkUbahn);
+        prefs.putInt("walkB", walkBus);
+        prefs.putInt("walkH", walkHarras);
+        Serial.println("[serial] walk saved");
+        nextRefreshMs = 0;
+      }
+    } else if (line.startsWith("morning ")) {          // morning <from hour> <to hour>
+      if (sscanf(line.c_str() + 8, "%d %d", &morningFrom, &morningTo) == 2) {
+        prefs.putInt("mFrom", morningFrom);
+        prefs.putInt("mTo", morningTo);
+        Serial.println("[serial] morning saved");
+        nextRefreshMs = 0;
+      }
+    } else if (line.startsWith("exit ")) {             // exit <1|2> <minutes> <stop name>
+      int i = line.substring(5).toInt() - 1;
+      int sp = line.indexOf(' ', 7);
+      if (i >= 0 && i < NPLACES && sp > 0) {
+        places[i].exitMins = line.substring(7, sp).toInt();
+        places[i].exitStop = line.substring(sp + 1);
+        prefs.putInt(i ? "exitMin2" : "exitMin1", places[i].exitMins);
+        prefs.putString(i ? "exit2" : "exit1", places[i].exitStop);
+        Serial.printf("[serial] exit %d saved\n", i + 1);
+      }
+    } else if (line.startsWith("preview ")) {          // preview night|off
+      preview = line.substring(8);
+      nextRefreshMs = 0;
     } else if (line == "routes") {                     // same as pressing D2
       toggleRoutes();
     } else if (line == "shot") {
@@ -1046,7 +1408,7 @@ void handleSerial() {
     } else if (line == "update") {
       checkForUpdate();
     } else if (line.length()) {
-      Serial.println("[serial] commands: channel beta|stable, heartbeat <url>|off, home, place, routes, shot, update");
+      Serial.println("[serial] commands: channel beta|stable, heartbeat <url>|off, home, place, exit, walk, morning, preview, routes, shot, update");
     }
     line = "";
   }
@@ -1061,8 +1423,15 @@ void setup() {
   channel = prefs.getString("channel", "stable");
   if (prefs.isKey("heartbeat")) heartbeatUrl = prefs.getString("heartbeat", "");
   homePos = prefs.getString("home", "");
-  places[0] = { prefs.getString("label1", ""), prefs.getString("pos1", "") };
-  places[1] = { prefs.getString("label2", ""), prefs.getString("pos2", "") };
+  places[0] = { prefs.getString("label1", ""), prefs.getString("pos1", ""),
+                prefs.getString("exit1", ""), prefs.getInt("exitMin1", 0) };
+  places[1] = { prefs.getString("label2", ""), prefs.getString("pos2", ""),
+                prefs.getString("exit2", ""), prefs.getInt("exitMin2", 0) };
+  walkUbahn = prefs.getInt("walkU", 0);
+  walkBus = prefs.getInt("walkB", 0);
+  walkHarras = prefs.getInt("walkH", 0);
+  morningFrom = prefs.getInt("mFrom", 0);
+  morningTo = prefs.getInt("mTo", 0);
 
   bool otaPending = otaPendingVerify();
   Serial.printf("\n===== departure board v%d (%s)%s =====\n", FW_VERSION, channel.c_str(), otaPending ? " new, unconfirmed" : "");
@@ -1112,9 +1481,9 @@ void setup() {
     }
   }
 
-  attachInterrupt(digitalPinToInterrupt(BTN_REFRESH), onBtn0, FALLING);
-  attachInterrupt(digitalPinToInterrupt(BTN_VIEW), onBtn1, FALLING);
-  attachInterrupt(digitalPinToInterrupt(BTN_INFO), onBtn2, FALLING);
+  attachInterrupt(digitalPinToInterrupt(BTN_REFRESH), onBtn0, CHANGE);
+  attachInterrupt(digitalPinToInterrupt(BTN_VIEW), onBtn1, CHANGE);
+  attachInterrupt(digitalPinToInterrupt(BTN_INFO), onBtn2, CHANGE);
 }
 
 void loop() {
@@ -1131,12 +1500,20 @@ void loop() {
   }
 
   if (infoUntilMs && millis() > infoUntilMs) { infoUntilMs = 0; nextRefreshMs = 0; }
-  if (routesUntilMs && millis() > routesUntilMs) { routesUntilMs = 0; nextRefreshMs = 0; }
+  if (toggledUntilMs && millis() > toggledUntilMs) { toggledUntilMs = 0; nextRefreshMs = 0; }
+  if (awakeUntilMs && millis() > awakeUntilMs) { awakeUntilMs = 0; nextRefreshMs = 0; }
 
   if (!infoUntilMs && millis() >= nextRefreshMs) {
-    bool night = timeValid(now) && localHour(now) >= NIGHT_FROM && localHour(now) < NIGHT_TO;
-    nextRefreshMs = millis() + (night ? REFRESH_NIGHT_SEC : REFRESH_SEC) * 1000UL;
-    if (WiFi.status() == WL_CONNECTED && timeValid(now)) routesUntilMs ? showRoutes() : refresh();
+    onSchedule = nextRefreshMs != 0;                 // 0 means a button or startup: draw at once
+    now = time(nullptr);
+    drawAt = onSchedule && now % 60 >= 60 - LEAD_SEC - 2 ? now - now % 60 + 60 : now;
+    if (timeValid(now) && sleeping(drawAt)) {
+      drawSleeping();
+    } else if (WiFi.status() == WL_CONNECTED && timeValid(now)) {
+      if (!weather.ok || now - weather.at >= (time_t)WEATHER_SEC) fetchWeather();
+      routesShowing(drawAt) ? showRoutes() : refresh();
+    }
+    nextRefreshMs = nextStartMs();
     checkBattery();
   }
 

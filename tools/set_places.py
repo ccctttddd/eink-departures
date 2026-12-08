@@ -3,7 +3,10 @@
 # the heartbeat address. They live in a file outside the repository; the board keeps its own copy.
 # Usage: set_places.py [FILE]   (default ~/.config/eink-departures/places.json)
 #   {"home": "<address>", "places": [{"label": "<shown on screen>", "address": "<address>"}, ...],
-#    "heartbeat": "<https://hc-ping.com/...>"}   (optional)
+#    "heartbeat": "<https://hc-ping.com/...>",
+#    "walk": {"ubahn": MIN, "bus": MIN, "harras": MIN}, "morning": [FROM_HOUR, TO_HOUR]}
+# A place may add "exit": {"stop": "<stop name>", "mins": MIN}, your own walk from where you get off.
+# Everything but home and places is optional.
 # Addresses are looked up with MVV's journey planner.
 import glob, json, os, sys, termios, time, urllib.parse, urllib.request
 
@@ -26,6 +29,13 @@ def locate(address):
 commands = [("home " + locate(config["home"]), "home saved")]
 for number, place in enumerate(config["places"][:2], 1):
     commands.append((f"place {number} {locate(place['address'])} {place['label']}", f"place {number} saved"))
+    if place.get("exit"):
+        commands.append((f"exit {number} {place['exit']['mins']} {place['exit']['stop']}", f"exit {number} saved"))
+if config.get("walk"):
+    walk = config["walk"]
+    commands.append((f"walk {walk['ubahn']} {walk['bus']} {walk['harras']}", "walk saved"))
+if config.get("morning"):
+    commands.append(("morning %d %d" % tuple(config["morning"]), "morning saved"))
 
 if config.get("heartbeat"):
     commands.append(("heartbeat " + config["heartbeat"], "heartbeat = "))

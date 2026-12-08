@@ -9,7 +9,8 @@ import freetype
 FIRST, LAST, DPI = 0x20, 0xFF, 141
 FONTS = [("Sans9", "FreeSans.ttf", 9), ("Sans12", "FreeSans.ttf", 12), ("Bold9", "FreeSansBold.ttf", 9),
          ("Bold12", "FreeSansBold.ttf", 12), ("Bold18", "FreeSansBold.ttf", 18)]
-DIGITS = [("Bold24", "FreeSansBold.ttf", 24)]      # large clock times only: 0-9 and :
+DIGITS = [("Bold24", "FreeSansBold.ttf", 24),      # large times and countdowns only: 0-9 and :
+          ("Bold36", "FreeSansBold.ttf", 36)]
 
 def convert(name, path, size, first=FIRST, last=LAST):
     face = freetype.Face(path)
