@@ -1,0 +1,40 @@
+# Run by hand to release the current beta.
+# Copies the exact beta files to the stable channel (docs/), which all other boards follow.
+name: promote
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Beta version to promote (must match docs/beta/version.json)"
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+jobs:
+  promote:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Copy beta to stable
+        env:
+          WANT: ${{ inputs.version }}
+        run: |
+          beta=$(sed -n 's/.*"version": *\([0-9]*\).*/\1/p' docs/beta/version.json)
+          stable=$(sed -n 's/.*"version": *\([0-9]*\).*/\1/p' docs/version.json 2>/dev/null || true)
+          [ "$beta" = "$WANT" ] || { echo "Beta is v$beta, not v$WANT."; exit 1; }
+          [ "$beta" -gt "${stable:-0}" ] || { echo "Stable is already v$stable."; exit 1; }
+          for f in firmware.bin bootloader.bin partitions.bin boot_app0.bin manifest.json version.json; do
+            cp "docs/beta/$f" "docs/$f"
+          done
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add docs
+          git commit -m "Stable v$beta"
+          git push

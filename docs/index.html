@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Departure board installer</title>
+<script type="module" src="https://unpkg.com/esp-web-tools@10.5.2/dist/web/install-button.js?module"></script>
+<style>
+  :root { --bg: #fafafa; --fg: #1a1a1a; --muted: #5c5c5c; --card: #fff; --line: #ddd; --accent: #0065ae; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #141414; --fg: #eee; --muted: #a8a8a8; --card: #1e1e1e; --line: #333; --accent: #8fa2ff; }
+  }
+  body { margin: 0; background: var(--bg); color: var(--fg); font: 17px/1.55 system-ui, sans-serif; }
+  main { max-width: 620px; margin: 0 auto; padding: 32px 16px 48px; }
+  h1 { font-size: 1.6rem; margin: 0 0 4px; }
+  .sub { color: var(--muted); margin: 0 0 28px; }
+  ol { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 20px 20px 20px 44px; }
+  li { margin: 0 0 12px; }
+  li:last-child { margin: 0; }
+  .install { margin: 28px 0; }
+  esp-web-install-button button { font: inherit; font-weight: 600; padding: 12px 22px; border-radius: 10px;
+    border: 0; background: var(--accent); color: #fff; cursor: pointer; }
+  .note { color: var(--muted); font-size: 0.92rem; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Departure board installer</h1>
+  <p class="sub">Reinstalls the board's software over USB. Only needed if the board has stopped working.</p>
+  <ol>
+    <li>Use <strong>Chrome</strong> or <strong>Edge</strong> on a laptop or desktop computer.</li>
+    <li>Plug the board into the computer with a USB-C cable.</li>
+    <li>On the small board inside, <strong>hold the B button</strong>, <strong>tap R</strong>, then <strong>release B</strong>.</li>
+    <li>Click <strong>Install</strong> below, choose the device that appears, and confirm.</li>
+    <li>When it finishes, tap <strong>R</strong> once. If the screen asks for Wi-Fi, follow the instructions on it.</li>
+  </ol>
+  <div class="install">
+    <esp-web-install-button manifest="manifest.json">
+      <button slot="activate">Install</button>
+      <span slot="unsupported">This browser can't install over USB. Please use Chrome or Edge on a computer.</span>
+      <span slot="not-allowed">This page needs to be opened over https.</span>
+    </esp-web-install-button>
+  </div>
+  <p class="note">Choosing "Erase device" also removes the saved Wi-Fi, so the board will ask to be set up again.</p>
+</main>
+</body>
+</html>

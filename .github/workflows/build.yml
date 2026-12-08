@@ -1,0 +1,78 @@
+# Builds every change with pinned toolchain and libraries. When FW_VERSION is higher than the
+# published beta, the build is published to docs/beta/, for boards on the beta channel.
+# No secrets are used: the heartbeat address is set on the board itself, so it is never published.
+name: build
+
+on:
+  push:
+    branches: [main]
+    paths: ["departure_board/**", "tools/build.sh", ".github/workflows/build.yml"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+env:
+  ARDUINO_CLI_VERSION: 1.6.0
+  ARDUINO_CLI_SHA256: 321ee249f44c78053234fec0f36101092bc6021bf24939e15e0cc2449c5ed250
+  ESP32_CORE: esp32:esp32@4.0.0
+  ESP32_INDEX: https://raw.githubusercontent.com/espressif/arduino-esp32/gh-pages/package_esp32_index.json
+  SEEED_GFX_COMMIT: 0dfdd7135425be82b5bb4b4b58d74dd51ab29a59
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install arduino-cli
+        run: |
+          curl -fsSLo cli.tgz "https://github.com/arduino/arduino-cli/releases/download/v${ARDUINO_CLI_VERSION}/arduino-cli_${ARDUINO_CLI_VERSION}_Linux_64bit.tar.gz"
+          echo "${ARDUINO_CLI_SHA256}  cli.tgz" | sha256sum -c -
+          mkdir -p "$HOME/bin" && tar -xzf cli.tgz -C "$HOME/bin" arduino-cli && rm cli.tgz
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.arduino15
+          key: arduino15-${{ env.ESP32_CORE }}-${{ env.ARDUINO_CLI_VERSION }}
+
+      - name: Install core and libraries
+        run: |
+          arduino-cli core update-index --additional-urls "$ESP32_INDEX"
+          arduino-cli core install "$ESP32_CORE" --additional-urls "$ESP32_INDEX"
+          arduino-cli lib update-index
+          arduino-cli lib install "ArduinoJson@7.4.3" "WiFiManager@2.0.17"
+          git clone -q https://github.com/Seeed-Studio/Seeed_GFX.git "$HOME/Arduino/libraries/Seeed_GFX"
+          git -C "$HOME/Arduino/libraries/Seeed_GFX" checkout -q "$SEEED_GFX_COMMIT"
+
+      - name: Build
+        run: tools/build.sh build/release
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: firmware
+          path: build/release
+
+      - name: Publish to beta
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        run: |
+          new=$(sed -n 's/.*"version": *\([0-9]*\).*/\1/p' build/release/version.json)
+          old=$(sed -n 's/.*"version": *\([0-9]*\).*/\1/p' docs/beta/version.json 2>/dev/null || echo 0)
+          if [ "$new" -le "${old:-0}" ]; then
+            echo "v$new is not newer than published beta v${old}; not publishing (bump FW_VERSION to release)."
+            exit 0
+          fi
+          mkdir -p docs/beta
+          cp build/release/* docs/beta/
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add docs/beta
+          git commit -m "Beta v$new"
+          git pull --rebase -q
+          git push
